@@ -79,6 +79,15 @@ class SamplingTests(unittest.TestCase):
                     self.assertEqual(np.count_nonzero(exact), count)
                     self.assertEqual(np.count_nonzero(higher), count + 1)
 
+    def test_nucleus_keeps_collectively_significant_small_probabilities(self):
+        # Each tail weight is below one ULP at a running sum of 2. Together
+        # they put the mass of the first token strictly below one half.
+        logits = np.full(100_002, -45.0)
+        logits[:2] = 0.0
+        p = self.distribution(logits, top_p=0.5)
+        self.assertEqual(np.count_nonzero(p), 2)
+        np.testing.assert_array_equal(p[:2], [0.5, 0.5])
+
     def test_temperature_then_top_k_then_renormalized_nucleus(self):
         logits = 2 * np.log([0.5, 0.3, 0.2])
         p = self.distribution(logits, temperature=2, top_k=2, top_p=0.6)

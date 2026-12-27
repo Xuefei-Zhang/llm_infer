@@ -433,6 +433,22 @@ def _check_sampling(temperature: float, top_k: int, top_p: float) -> None:
         raise ValueError("top_p must be in [0, 1]")
 
 
+def _nucleus_size(ranked: np.ndarray, cutoff: float) -> int:
+    """Return the length of the shortest prefix reaching cutoff in ranked order."""
+    # Rescale so equal weights count as ones. fsum retains tiny tail weights
+    # that a sequential cumulative sum would repeatedly round away.
+    weights = (ranked / ranked[0]).tolist()
+    total = math.fsum(weights)
+    low, high = 1, len(weights)
+    while low < high:
+        mid = (low + high) // 2
+        if math.fsum(weights[:mid]) / total < cutoff:
+            low = mid + 1
+        else:
+            high = mid
+    return low
+
+
 def sample_next_token(logits: np.ndarray, temperature: float = 1.0,
                       top_k: int = 0, top_p: float = 0.0) -> int:
     """Sample one token ID from a vector of logits, without modifying it.
@@ -455,13 +471,7 @@ def sample_next_token(logits: np.ndarray, temperature: float = 1.0,
             probs[order[top_k:]] = 0
             probs /= probs.sum()
         if 0 < top_p < 1:
-            # Count equal weights as ones so a uniform prefix has mass k/n
-            # even on platforms where longdouble is identical to float64.
-            # Normalize the CDF itself, leaving the requested cutoff intact.
-            ranked = probs[order]
-            cumulative = np.cumsum(ranked / ranked[0], dtype=np.longdouble)
-            cumulative = (cumulative / cumulative[-1]).astype(np.float64)
-            keep = np.searchsorted(cumulative, top_p, side="left") + 1
+            keep = _nucleus_size(probs[order], top_p)
             probs[order[keep:]] = 0
             probs /= probs.sum()
 
