@@ -55,6 +55,30 @@ class SamplingTests(unittest.TestCase):
         p = self.distribution(np.log([0.5, 0.3, 0.2]), top_p=0.8)
         np.testing.assert_allclose(p, [0.625, 0.375, 0])
 
+    def test_nucleus_respects_the_float_just_above_a_boundary(self):
+        above_half = np.nextafter(0.5, 1.0)
+        for size in (2, 4, 8):
+            with self.subTest(size=size):
+                exact = self.distribution(np.zeros(size), top_p=0.5)
+                higher = self.distribution(np.zeros(size), top_p=above_half)
+                self.assertEqual(np.count_nonzero(exact), size // 2)
+                self.assertEqual(np.count_nonzero(higher), size // 2 + 1)
+        filtered = self.distribution(np.zeros(6), top_k=2, top_p=above_half)
+        np.testing.assert_array_equal(filtered, [0.5, 0.5, 0, 0, 0, 0])
+        higher = self.distribution(np.log([0.5, 0.3, 0.2]), top_p=np.nextafter(0.8, 1.0))
+        np.testing.assert_allclose(higher, [0.5, 0.3, 0.2])
+
+    def test_uniform_nucleus_cutoffs_use_the_full_probability_mass(self):
+        for size in (3, 7, 10, 11, 20, 31):
+            for count in range(1, size):
+                cutoff = count / size
+                with self.subTest(size=size, count=count):
+                    logits = np.zeros(size)
+                    exact = self.distribution(logits, top_p=cutoff)
+                    higher = self.distribution(logits, top_p=np.nextafter(cutoff, 1.0))
+                    self.assertEqual(np.count_nonzero(exact), count)
+                    self.assertEqual(np.count_nonzero(higher), count + 1)
+
     def test_temperature_then_top_k_then_renormalized_nucleus(self):
         logits = 2 * np.log([0.5, 0.3, 0.2])
         p = self.distribution(logits, temperature=2, top_k=2, top_p=0.6)

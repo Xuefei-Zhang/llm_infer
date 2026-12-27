@@ -47,8 +47,8 @@ def _softmax(x: np.ndarray, temperature: float = 1.0) -> np.ndarray:
             shifted = x / temperature - maximum / temperature
         else:
             shifted = (x - maximum) / temperature
-        weights = np.exp(shifted)
-        return weights / weights.sum(axis=-1, keepdims=True)
+        log_total = np.log(np.exp(shifted).sum(axis=-1, keepdims=True))
+        return np.exp(shifted - log_total)
 
 
 class Tokenizer:
@@ -455,10 +455,13 @@ def sample_next_token(logits: np.ndarray, temperature: float = 1.0,
             probs[order[top_k:]] = 0
             probs /= probs.sum()
         if 0 < top_p < 1:
-            cumulative = np.cumsum(probs[order])
-            # Allow a one-ULP roundoff at an exact boundary (e.g. 0.5 + 0.3).
-            threshold = np.nextafter(float(top_p), 0.0)
-            keep = np.searchsorted(cumulative, threshold, side="left") + 1
+            # Count equal weights as ones so a uniform prefix has mass k/n
+            # even on platforms where longdouble is identical to float64.
+            # Normalize the CDF itself, leaving the requested cutoff intact.
+            ranked = probs[order]
+            cumulative = np.cumsum(ranked / ranked[0], dtype=np.longdouble)
+            cumulative = (cumulative / cumulative[-1]).astype(np.float64)
+            keep = np.searchsorted(cumulative, top_p, side="left") + 1
             probs[order[keep:]] = 0
             probs /= probs.sum()
 

@@ -8,7 +8,7 @@ from llm_inference import SimpleLLM, Tokenizer, generate_text
 
 
 def _run_example(number: int, title: str, prompts: List[str], max_new_tokens: int,
-                 temperature: float, top_k: int = 0, top_p: float = 0.0) -> None:
+                 **sampling) -> None:
     """Keep one set of random weights for all prompts within an example."""
     print("=" * 60)
     print(f"EXAMPLE {number}: {title}")
@@ -23,8 +23,7 @@ def _run_example(number: int, title: str, prompts: List[str], max_new_tokens: in
     )
     for prompt in prompts:
         generated = generate_text(
-            model, tokenizer, prompt, max_new_tokens=max_new_tokens,
-            temperature=temperature, top_k=top_k, top_p=top_p,
+            model, tokenizer, prompt, max_new_tokens=max_new_tokens, **sampling,
         )
         print(f"Decoded prompt + continuation: {generated}\n")
 
