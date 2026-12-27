@@ -12,10 +12,43 @@ C++ Engineer Notes:
 - Python's reference counting vs C++ manual memory management
 """
 
-import numpy as np
-from typing import List, Dict, Tuple, Optional
 import math
+from numbers import Real
+import re
 import time
+from typing import List, Optional, Tuple
+
+import numpy as np
+
+
+def _check_count(name: str, value: int, minimum: int = 1) -> None:
+    if (not isinstance(value, (int, np.integer)) or isinstance(value, bool)
+            or value < minimum):
+        raise ValueError(f"{name} must be an integer >= {minimum}")
+
+
+def _head_dim(embed_dim: int, num_heads: int) -> int:
+    _check_count("embed_dim", embed_dim)
+    _check_count("num_heads", num_heads)
+    if embed_dim % num_heads:
+        raise ValueError("embed_dim must be divisible by num_heads")
+    return embed_dim // num_heads
+
+
+def _softmax(x: np.ndarray, temperature: float = 1.0) -> np.ndarray:
+    """Normalize each row. A masked (-inf) entry gets zero probability."""
+    maximum = np.max(x, axis=-1, keepdims=True)
+    if not np.isfinite(maximum).all():
+        raise ValueError("Each row needs a finite maximum (no NaN, +inf or fully masked rows)")
+    # With a tiny temperature shift first to keep the maximum at zero.
+    # With a large one scale first to avoid overflow subtracting opposite extremes.
+    with np.errstate(over="ignore", under="ignore"):
+        if temperature > 1:
+            shifted = x / temperature - maximum / temperature
+        else:
+            shifted = (x - maximum) / temperature
+        weights = np.exp(shifted)
+        return weights / weights.sum(axis=-1, keepdims=True)
 
 
 class Tokenizer:
@@ -54,23 +87,9 @@ class Tokenizer:
 
         C++ equivalent: std::vector<int> encode(const std::string& text)
         """
-        # Convert to lowercase and split by space
-        # C++ equivalent: text manipulation using std::transform and string operations
-        tokens = text.lower().split()
-        token_ids = []
-
-        for token in tokens:
-            if token in self.vocab:
-                token_ids.append(self.vocab[token])
-            else:
-                # Handle punctuation separately
-                for char in token:
-                    if char in self.vocab:
-                        token_ids.append(self.vocab[char])
-                    else:
-                        token_ids.append(self.vocab["<unk>"])
-
-        return token_ids
+        # Match special tokens first, then whole words and individual punctuation.
+        tokens = re.findall(r"</?s>|<pad>|<unk>|\w+|[^\w\s]", text.lower())
+        return [self.vocab.get(token, self.vocab["<unk>"]) for token in tokens]
 
     def decode(self, token_ids: List[int]) -> str:
         """
@@ -78,8 +97,13 @@ class Tokenizer:
 
         C++ equivalent: std::string decode(const std::vector<int>& token_ids)
         """
-        tokens = [self.inv_vocab.get(token_id, "<unk>") for token_id in token_ids]
-        return " ".join(tokens)
+        pieces = []
+        for token_id in token_ids:
+            token = self.inv_vocab.get(token_id, "<unk>")
+            if pieces and pieces[-1] != " " and token not in (".", ",", "?", "!", " "):
+                pieces.append(" ")
+            pieces.append(token)
+        return "".join(pieces)
 
 
 class AttentionLayer:
@@ -97,9 +121,7 @@ class AttentionLayer:
     def __init__(self, embed_dim: int, num_heads: int):
         self.embed_dim = embed_dim
         self.num_heads = num_heads
-        self.head_dim = embed_dim // num_heads
-
-        assert self.head_dim * num_heads == embed_dim, "embed_dim must be divisible by num_heads"
+        self.head_dim = _head_dim(embed_dim, num_heads)
 
         # Weight matrices for Query, Key, Value, and Output projections
         # C++ equivalent: std::vector<std::vector<float>> W_q(embed_dim, std::vector<float>(embed_dim))
@@ -107,25 +129,36 @@ class AttentionLayer:
         self.W_k = np.random.randn(embed_dim, embed_dim) * 0.02
         self.W_v = np.random.randn(embed_dim, embed_dim) * 0.02
         self.W_o = np.random.randn(embed_dim, embed_dim) * 0.02
-        
+
     def scaled_dot_product_attention(self, Q: np.ndarray, K: np.ndarray, V: np.ndarray, mask: Optional[np.ndarray] = None):
         """
         Compute scaled dot-product attention.
         Q: Query matrix (batch_size, num_heads, seq_len, head_dim)
         K: Key matrix (batch_size, num_heads, seq_len, head_dim)
         V: Value matrix (batch_size, num_heads, seq_len, head_dim)
+        mask: additive scores broadcastable to (batch, heads, seq_len, seq_len).
+              Use 0 for visible keys and -inf for hidden keys.
 
         C++ equivalent: Would use Eigen::MatrixXd or raw float pointers with BLAS
         """
+        if (Q.ndim != 4 or Q.shape != K.shape or Q.shape != V.shape
+                or Q.shape[1] != self.num_heads or Q.shape[3] != self.head_dim
+                or 0 in Q.shape):
+            raise ValueError("Q, K and V must share shape (batch, num_heads, seq_len, head_dim)")
+
         # Calculate attention scores
         # C++ equivalent: Eigen::MatrixXd scores = Q * K.transpose() / sqrt(d_k);
         d_k = Q.shape[-1]
-        scores = np.matmul(Q, K.transpose(0, 1, 3, 2)) / math.sqrt(d_k)  # Fixed transpose for 4D tensors
+        scores = np.matmul(Q, K.transpose(0, 1, 3, 2)) / math.sqrt(d_k)
 
         # Apply mask if provided (for causal attention in autoregressive models)
         # In C++, this would be element-wise addition with bounds checking
         if mask is not None:
-            scores = scores + mask
+            mask = np.asarray(mask)
+            if mask.dtype.kind not in "iuf":
+                raise ValueError("mask must be a numeric additive mask")
+            # The mask can expand to match the scores, never the other way around.
+            scores = scores + np.broadcast_to(mask, scores.shape)
 
         # Apply softmax to get attention weights
         attention_weights = self.softmax(scores)
@@ -141,10 +174,7 @@ class AttentionLayer:
 
         C++ equivalent: Would implement with manual loop and proper floating-point handling
         """
-        # Stable softmax: subtract max for numerical stability
-        # C++ equivalent: std::transform with custom function
-        exp_x = np.exp(x - np.max(x, axis=-1, keepdims=True))
-        return exp_x / np.sum(exp_x, axis=-1, keepdims=True)
+        return _softmax(x)
 
     def forward(self, x: np.ndarray, mask: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray]:
         """
@@ -153,6 +183,8 @@ class AttentionLayer:
 
         C++ equivalent: Would take Eigen::TensorMap or similar and return pair of tensors
         """
+        if x.ndim != 3 or x.shape[2] != self.embed_dim or 0 in x.shape:
+            raise ValueError("x must have shape (batch, seq_len, embed_dim)")
         batch_size, seq_len, embed_dim = x.shape
 
         # Linear projections (matrix multiplications)
@@ -191,6 +223,8 @@ class FeedForwardNetwork:
     """
 
     def __init__(self, embed_dim: int, ff_dim: int):
+        _check_count("embed_dim", embed_dim)
+        _check_count("ff_dim", ff_dim)
         # Weight matrices and bias vectors
         # C++ equivalent: Would allocate contiguous memory blocks
         self.W1 = np.random.randn(embed_dim, ff_dim) * 0.02
@@ -244,7 +278,7 @@ class TransformerBlock:
     def layer_norm(self, x: np.ndarray, weights: np.ndarray) -> np.ndarray:
         """
         Simplified layer normalization.
-        In practice, this would also include bias terms and epsilon for numerical stability.
+        Includes a scale and a small epsilon for numerical stability, with zero bias.
 
         C++ equivalent: Would implement with vectorized operations and proper SIMD instructions
         """
@@ -287,6 +321,10 @@ class SimpleLLM:
     """
 
     def __init__(self, vocab_size: int, embed_dim: int, num_heads: int, num_layers: int, max_seq_len: int):
+        _check_count("vocab_size", vocab_size)
+        _head_dim(embed_dim, num_heads)
+        _check_count("num_layers", num_layers)
+        _check_count("max_seq_len", max_seq_len)
         self.vocab_size = vocab_size
         self.embed_dim = embed_dim
         self.num_heads = num_heads
@@ -328,27 +366,22 @@ class SimpleLLM:
             -(math.log(10000.0) / embed_dim)
         )
 
-        # Apply sine to even indices and cosine to odd indices
-        pos_enc[:, 0::2] = np.sin(position * div_term)  # Even indices: sin
-        pos_enc[:, 1::2] = np.cos(position * div_term)  # Odd indices: cos
+        # For odd widths, the last sine has no cosine partner.
+        angles = position * div_term
+        pos_enc[:, 0::2] = np.sin(angles)
+        pos_enc[:, 1::2] = np.cos(angles[:, :embed_dim // 2])
 
         return pos_enc
 
     def create_causal_mask(self, seq_len: int) -> np.ndarray:
         """
         Create a causal mask for autoregressive generation.
-        This ensures that each token can only attend to previous tokens.
+        Each token can attend to itself and previous tokens.
 
         C++ equivalent: Would create a 2D array with upper triangle set to -inf
         """
-        # Create mask filled with negative infinity
-        # C++ equivalent: Nested loop to fill matrix
-        mask = np.full((seq_len, seq_len), float('-inf'))
-
-        # Set upper triangular part (above diagonal) to 0, rest remains -inf
-        # This allows each position to attend to itself and previous positions
-        mask = np.triu(mask, k=1)
-        return mask
+        _check_count("seq_len", seq_len)
+        return np.triu(np.full((seq_len, seq_len), -np.inf), k=1)
 
     def forward(self, input_ids: np.ndarray) -> np.ndarray:
         """
@@ -357,7 +390,15 @@ class SimpleLLM:
 
         C++ equivalent: Would accept Eigen::MatrixXi and return Eigen::MatrixXd
         """
-        batch_size, seq_len = input_ids.shape
+        input_ids = np.asarray(input_ids)
+        if input_ids.ndim != 2 or 0 in input_ids.shape or input_ids.dtype.kind not in "iu":
+            raise ValueError("input_ids must be a nonempty integer array of shape (batch, seq_len)")
+        seq_len = input_ids.shape[1]
+        if seq_len > self.max_seq_len:
+            raise ValueError(f"seq_len exceeds max_seq_len ({self.max_seq_len})")
+        # Negative indices would silently select embeddings from the end of the table.
+        if np.any(input_ids < 0) or np.any(input_ids >= self.vocab_size):
+            raise ValueError(f"input_ids must be in [0, {self.vocab_size})")
 
         # Token embedding lookup - this is essentially indexing into a table
         # C++ equivalent: Loop with pointer arithmetic or optimized gather operation
@@ -383,94 +424,87 @@ class SimpleLLM:
         return logits
 
 
-def sample_next_token(logits: np.ndarray, temperature: float = 1.0, top_k: int = 0, top_p: float = 0.0) -> int:
+def _check_sampling(temperature: float, top_k: int, top_p: float) -> None:
+    if (not isinstance(temperature, Real) or isinstance(temperature, bool)
+            or not math.isfinite(temperature) or temperature <= 0):
+        raise ValueError("temperature must be finite and positive")
+    _check_count("top_k", top_k, minimum=0)
+    if not isinstance(top_p, Real) or isinstance(top_p, bool) or not 0 <= top_p <= 1:
+        raise ValueError("top_p must be in [0, 1]")
+
+
+def sample_next_token(logits: np.ndarray, temperature: float = 1.0,
+                      top_k: int = 0, top_p: float = 0.0) -> int:
+    """Sample one token ID from a vector of logits, without modifying it.
+
+    Temperature scales the logits. Top-k limits the candidates, then top-p
+    retains the shortest ranked prefix reaching the requested probability.
+    Zero disables either filter. Ties favor lower token IDs.
     """
-    Sample the next token from the probability distribution.
-    This is where randomness comes into play for text generation.
+    _check_sampling(temperature, top_k, top_p)
+    logits = np.asarray(logits)
+    if logits.ndim != 1 or not logits.size or logits.dtype.kind not in "iuf":
+        raise ValueError("logits must be a nonempty vector of real numbers")
+    logits = logits.astype(np.float64, copy=False)
+    probs = _softmax(logits, temperature)
 
-    Args:
-        logits: Raw model outputs for the next token
-        temperature: Controls randomness (lower = more deterministic)
-        top_k: Keep only top-k tokens for sampling
-        top_p: Keep only tokens that make up top_p probability mass
+    if 0 < top_k < logits.size or 0 < top_p < 1:
+        # A stable ranking gives exactly k candidates even at a tie.
+        order = np.argsort(-logits, kind="stable")
+        if 0 < top_k < logits.size:
+            probs[order[top_k:]] = 0
+            probs /= probs.sum()
+        if 0 < top_p < 1:
+            cumulative = np.cumsum(probs[order])
+            # Allow a one-ULP roundoff at an exact boundary (e.g. 0.5 + 0.3).
+            threshold = np.nextafter(float(top_p), 0.0)
+            keep = np.searchsorted(cumulative, threshold, side="left") + 1
+            probs[order[keep:]] = 0
+            probs /= probs.sum()
 
-    C++ equivalent: Would take float* array and return int, with manual memory management
-    """
-    # Apply temperature scaling to control randomness
-    # Lower temperature = more deterministic, higher = more random
-    logits = logits / temperature
-
-    # Apply top-k filtering to limit sampling to top k options
-    # C++ equivalent: Partial sort or heap operations
-    if top_k > 0:
-        # Create mask for tokens outside top-k
-        indices_to_remove = logits < np.sort(logits)[-top_k]
-        logits[indices_to_remove] = float('-inf')
-
-    # Convert logits to probabilities using softmax
-    # C++ equivalent: Manual exponentiation with numerical stability
-    probs = np.exp(logits - np.max(logits))  # Numerical stability
-    probs = probs / np.sum(probs)
-
-    # Sample from the probability distribution
-    # C++ equivalent: Random number generation with weighted choice
-    next_token = np.random.choice(len(probs), p=probs)
-
-    return next_token
+    # Like std::discrete_distribution, draw an index in vocabulary order.
+    return int(np.random.choice(len(probs), p=probs))
 
 
 def generate_text(model: SimpleLLM, tokenizer: Tokenizer, prompt: str, max_new_tokens: int = 50,
-                 temperature: float = 1.0, top_k: int = 0, top_p: float = 0.0) -> str:
+                  temperature: float = 1.0, top_k: int = 0, top_p: float = 0.0) -> str:
+    """Decode the prompt and continuation, stopping at EOS or the context limit.
+
+    An empty prompt uses a hidden start token. The full prefix is recomputed
+    at every step, so the result never requires discarding earlier context.
     """
-    Generate text using the trained model.
-    This is the core inference function that generates tokens one by one.
+    _check_count("max_new_tokens", max_new_tokens, minimum=0)
+    _check_sampling(temperature, top_k, top_p)
+    tokens = tokenizer.encode(prompt)
+    if len(tokens) > model.max_seq_len:
+        raise ValueError(f"prompt exceeds max_seq_len ({model.max_seq_len})")
 
-    C++ equivalent: Would take references to model/tokenizer objects and return std::string
-    """
-    # Encode the prompt to token IDs
-    # C++ equivalent: tokenizer.encode(prompt) returning std::vector<int>
-    input_ids = np.array([tokenizer.encode(prompt)])
+    hidden_prefix = 0
+    if not tokens:
+        tokens.append(tokenizer.vocab["<s>"])
+        hidden_prefix = 1
 
-    # Initialize sequence with prompt tokens
-    generated_tokens = input_ids[0].tolist()  # Start with prompt tokens
-
+    budget = min(max_new_tokens, model.max_seq_len - len(tokens))
     print(f"Input: {prompt}")
-    print(f"Generating {max_new_tokens} new tokens...")
+    print(f"Generating up to {budget} new tokens...")
+    start_time = time.perf_counter()
 
-    start_time = time.time()
-
-    # Autoregressive generation loop - generate one token at a time
-    for i in range(max_new_tokens):
-        # Get logits for the current sequence
-        # This processes the entire sequence through the model
-        logits = model.forward(np.array([generated_tokens]))
-
-        # Get logits for the last token only (where we want to predict next)
-        # Shape: (vocab_size,) - probabilities for each possible next token
-        next_token_logits = logits[0, -1, :]  # Shape: (vocab_size,)
-
-        # Sample next token from the probability distribution
-        next_token = sample_next_token(next_token_logits, temperature, top_k, top_p)
-
-        # Append to generated sequence
-        generated_tokens.append(next_token)
-
-        # Stop if end-of-sequence token is generated
-        if next_token == tokenizer.vocab.get("</s>", -1):
-            print(f"End-of-sequence token generated at step {i+1}")
+    for step in range(1, budget + 1):
+        # Only the final row predicts the next token. The other rows predict
+        # tokens we already have in the prefix.
+        logits = model.forward(np.array([tokens], dtype=np.int64))
+        next_token = sample_next_token(logits[0, -1], temperature, top_k, top_p)
+        tokens.append(next_token)
+        if next_token == tokenizer.vocab["</s>"]:
+            print(f"End-of-sequence token generated at step {step}")
             break
 
-        # Print progress periodically
-        if i % 10 == 0 or i == max_new_tokens - 1:
-            current_text = tokenizer.decode(generated_tokens)
-            print(f"Generated {i+1}/{max_new_tokens}: {current_text}")
+        if step == 1 or step % 10 == 0 or step == budget:
+            print(f"Generated {step}/{budget}: {tokenizer.decode(tokens[hidden_prefix:])}")
 
-    end_time = time.time()
-    print(f"\nGeneration completed in {end_time - start_time:.2f} seconds")
-
-    # Decode the full sequence (prompt + generated) to text
-    full_text = tokenizer.decode(generated_tokens)
-    return full_text
+    elapsed = time.perf_counter() - start_time
+    print(f"\nGeneration completed in {elapsed:.2f} seconds")
+    return tokenizer.decode(tokens[hidden_prefix:])
 
 
 def main():
@@ -480,7 +514,8 @@ def main():
 
     C++ equivalent: int main() with similar initialization and execution flow
     """
-    print("=== LLM Inference Implementation ===\n")
+    np.random.seed(42)
+    print("=== LLM Inference Implementation (untrained random weights, seed 42) ===\n")
 
     # Initialize tokenizer
     tokenizer = Tokenizer()
@@ -512,7 +547,8 @@ def main():
         tokenizer=tokenizer,
         prompt=prompt1,
         max_new_tokens=20,
-        temperature=0.8
+        temperature=0.8,
+        top_p=0.9
     )
     print(f"\nFinal output: {generated_text1}\n")
 

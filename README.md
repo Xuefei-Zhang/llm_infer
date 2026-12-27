@@ -1,16 +1,24 @@
 # LLM Inference Implementation for C++ Engineers
 
-This project provides a comprehensive implementation and explanation of Large Language Model (LLM) inference, specifically designed for C++ engineers who want to understand how LLMs work under the hood.
+Follow a prompt through a small decoder-only Transformer in Python and NumPy.
+The code comments connect tensor operations to C++ arrays and matrix operations.
+The model has **random, untrained weights and a 20-token vocabulary**. Its output
+illustrates the inference steps. It cannot answer questions, translate or summarize.
+No model download, network service or GPU is required to run the examples.
+
+[中文项目 Wiki](WIKI.md) · [Illustrated guide for C++ engineers](llm_inference_explained.md)
 
 ## Project Structure
 
 ```
-llm_inference/
-├── llm_inference.py          # Main LLM implementation with C++-oriented comments
-├── use_cases.py             # Common inference use cases (text generation, chat, etc.)
-├── llm_inference_explained.md # Detailed documentation with Mermaid diagrams
-├── requirements.txt         # Python dependencies
-└── README.md              # This file
+llm_infer/
+├── llm_inference.py           # Tokenization, forward pass, sampling and generation
+├── use_cases.py               # Six prompt formats
+├── llm_inference_explained.md # English guide with Mermaid diagrams
+├── tests/                     # Numerical and boundary tests
+├── requirements.txt           # NumPy dependency
+├── WIKI.md                    # Chinese guide
+└── README.md
 ```
 
 ## What You'll Learn
@@ -57,20 +65,39 @@ Practical examples demonstrating:
 
 ## Getting Started
 
-1. Install dependencies:
+Run these commands from the project directory in a Python 3 environment.
+
 ```bash
-pip install -r requirements.txt
+python3 -m pip install -r requirements.txt
+python3 llm_inference.py
+python3 use_cases.py
+python3 -m unittest discover -s tests -v
 ```
 
-2. Run the main implementation:
-```bash
-python llm_inference.py
+Both scripts set the NumPy seed to 42 before initializing the weights. With a
+fixed environment the sampled sequences repeat, while the reported timings vary.
+The test suite uses Python's standard library and NumPy.
+
+### Inspect one step
+
+```python
+import numpy as np
+from llm_inference import SimpleLLM, Tokenizer, generate_text, sample_next_token
+
+np.random.seed(42)
+t = Tokenizer()
+m = SimpleLLM(len(t.vocab), embed_dim=9, num_heads=3, num_layers=1, max_seq_len=8)
+ids = np.array([t.encode("Hello, world!")])
+print(ids.tolist(), m.forward(ids).shape)  # [[4, 16, 5, 18]] (1, 4, 20)
+print(sample_next_token(np.log([0.25, 0.15, 0.60]), top_p=0.5))  # 2
+print(generate_text(m, t, "Hello, world!", max_new_tokens=10, top_k=1))
 ```
 
-3. Run the use cases:
-```bash
-python use_cases.py
-```
+The four input tokens leave room for up to four more. Generation returns the
+decoded prompt and continuation, stopping at a sampled `</s>` or the context
+limit. An overlong prompt raises `ValueError`. An empty prompt uses a hidden
+`<s>` that counts toward the limit. Use `top_k=1` for greedy decoding with a
+positive temperature. Zero disables either top-k or top-p filtering.
 
 ## Key Takeaways for C++ Engineers
 
